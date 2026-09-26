@@ -28,6 +28,13 @@ uint8_t dur=20;
 uint8_t current=0;
 uint8_t start=0;
 uint32_t trigger_threshold=1000;
+uint8_t home_triggered=0;
+uint32_t home_trigger_clock=0;
+// Touch fires only once the slope drop has held this long. Motor ripple dips
+// recover within half a ripple period; contact does not.
+uint32_t touch_hold_ticks=0;
+uint8_t drop_active=0;
+uint32_t drop_clock=0;
 struct gpio_adc temp_in;
 struct gpio_out led;
 struct gpio_out power;
@@ -115,7 +122,9 @@ idm_delay_wakeup(struct timer *timer)
     #if CONFIG_FOR_K1
       timer->waketime=timer->waketime+timer_from_us(4000);
     #else
-      timer->waketime=timer->waketime+timer_from_us(2000);
+      // Poll for a finished conversion well inside the ~1.65 ms conversion
+      // period; read_ready_sample() only reads data the LDC1612 flags as new.
+      timer->waketime=timer->waketime+timer_from_us(500);
     #endif
         return SF_RESCHEDULE;
 }
@@ -184,91 +193,89 @@ command_idm_set_threshold(uint32_t *args)
 }
 DECL_COMMAND(command_idm_set_threshold,"cartographer_set_threshold trigger=%u untrigger=%u");
 
-void
-idm_home_task(void)
+// Only read a conversion the LDC1612 flags as unread (STATUS.UNREADCONV0).
+// Blind reads on a 2 ms timer against the free-running ~1.65 ms conversion
+// returned duplicated and aged samples, which the touch slope below turned
+// into speed-proportional noise.
+#define LDC_REG_STATUS 0x18
+#define LDC_STATUS_UNREADCONV0 (1 << 3)
+static uint32_t
+read_ready_sample(void)
 {
-    /*if(!idm_home_flag)
-    {
-        if(idm_hometime==-1)
-            idm_hometime=timer_read_time();
-        if(idm_hometime+10000000>timer_read_time()){
-            if(idm_hometime-10000000>timer_read_time())
-                idm_hometime=timer_read_time();
-            return;
-        }
-        idm_hometime=timer_read_time();
-    }*/
-    if(!idm_home_flag)
-        return;
-    if(trigger_method)
-    {
-	if(homing_freq==0)
-	{
-	    idm_hometime=timer_read_time();
-	    homing_freq = read_channel();
-	    return;
-	}
-	uint32_t time=timer_read_time();
-	
-	if(timer_is_before(time,idm_hometime+timer_from_us(dur*100)))
-	{
-	    return;
-	}
-	idm_hometime=time;
-	uint32_t data=read_channel();
-	if(current<num)
-	{
-	    stack[current]=data-homing_freq;
-	    homing_freq=data;
-	    current++;
-	    if(start==0)
-	    	return;
-	}
-	else
-	{
-	    start=1;
-	    current=0;
-	    stack[current]=data-homing_freq;
-	    homing_freq=data;
-	    current++;
-	}
-	int32_t avr=0;
-	for(int i=0;i<num;i++)
-	    avr+=stack[i];
-	avr=avr/10;
-	if(max>trigger_threshold+avr && max>100)
-	{
-	    trsync_do_trigger(idm_ts, idm_trigger_reason);
-	    homing_freq=0;
-	    start=0;
-	    max=0;
-	    current=0;
-	    }
-	else if(avr>max)
-	{
-	    max=avr;
-	}
-	//irq_disable();
+    if (!(readRegister(LDC_REG_STATUS) & LDC_STATUS_UNREADCONV0))
+        return 0;
+    return read_channel();
+}
 
-	//irq_enable();
+static void
+home_trigger(uint32_t clock)
+{
+    irq_disable();
+    trsync_do_trigger(idm_ts, idm_trigger_reason);
+    irq_enable();
+    if (!home_triggered) {
+        home_triggered = 1;
+        home_trigger_clock = clock;
+    }
+}
+
+static void
+home_sample(uint32_t clock, uint32_t data)
+{
+    if (!trigger_method)
+    {
+        if(data>trigger_freq)
+        {
+            home_trigger(clock);
+            gpio_out_write(led,1);
+        }
+        else if(data<untrigger_freq)
+            gpio_out_write(led,0);
+        return;
+    }
+    if(homing_freq==0)
+    {
+        homing_freq=data;
+        return;
+    }
+    stack[current]=data-homing_freq;
+    homing_freq=data;
+    if(++current>=num)
+    {
+        current=0;
+        start=1;
+    }
+    if(!start)
+        return;
+    int32_t avr=0;
+    for(int i=0;i<num;i++)
+        avr+=stack[i];
+    avr=avr/num;
+    // Signed: the old unsigned `threshold + avr` wrapped for a strongly
+    // falling slope and could then never trigger.
+    if(max-avr>(int32_t)trigger_threshold && max>100)
+    {
+        if(!drop_active)
+        {
+            drop_active=1;
+            drop_clock=clock;
+        }
+        if(!timer_is_before(clock, drop_clock+touch_hold_ticks))
+        {
+            // Report where the drop began, so the hold adds press depth
+            // but does not shift the measured position.
+            home_trigger(drop_clock);
+            // One contact per home; the plugin sends stop_home next.
+            idm_home_flag=0;
+        }
     }
     else
     {
-	uint32_t data = read_channel();
-	if(data==0)
-            return;
-	irq_disable();
-	if(data>trigger_freq)
-	{
-	    trsync_do_trigger(idm_ts, idm_trigger_reason);
-	    gpio_out_write(led,1);
-	}
-	else if(data<untrigger_freq)
-	    gpio_out_write(led,0);
-	irq_enable();
+        drop_active=0;
+        if(avr>max)
+            max=avr;
     }
 }
-DECL_TASK(idm_home_task);
 void
 command_idm_home(uint32_t *args)
 {
@@ -276,11 +283,16 @@ command_idm_home(uint32_t *args)
     idm_trigger_reason=args[1];
     idm_trigger_invert=args[2];
     trigger_threshold=args[3];
-    trigger_method=args[4];
+    // Low byte: method. Upper bits: touch hold in ms. Older firmware only
+    // tests trigger_method for non-zero, so it ignores the hold.
+    trigger_method=args[4] & 0xff;
+    touch_hold_ticks=timer_from_us((args[4] >> 8) * 1000);
+    drop_active=0;
     homing_freq=0;
     start=0;
     max=0;
     current=0;
+    home_triggered=0;
     idm_home_flag=1;
 }
 DECL_COMMAND(command_idm_home,"cartographer_home trsync_oid=%c trigger_reason=%c trigger_invert=%c threshold=%u trigger_method=%u");
@@ -292,6 +304,16 @@ command_idm_stop_home(uint32_t *args)
     idm_ts=NULL;
 }
 DECL_COMMAND(command_idm_stop_home,"cartographer_stop_home");
+
+// Clock of the sample that fired the trigger, so the host can take the
+// stepper position at the trigger instead of where the axis stopped.
+void
+command_idm_query_home(uint32_t *args)
+{
+    sendf("cartographer_home_state triggered=%c trigger_clock=%u",
+          home_triggered, home_trigger_clock);
+}
+DECL_COMMAND(command_idm_query_home,"cartographer_query_home");
 
 void
 command_idm_base_read(uint32_t *args)
@@ -308,7 +330,7 @@ DECL_COMMAND(command_idm_base_read,"cartographer_base_read len=%c offset=%hu");
 void
 idm_update_task(void)
 {
-    if(!idm_status)
+    if(!idm_status && !idm_home_flag)
     {
         if(!sched_check_wake(&idm_update))
             return;
@@ -316,24 +338,29 @@ idm_update_task(void)
     else if(!sched_check_wake(&idm_delay))
         return;
     uint32_t data,clock;
-    //if(gpio_in_read(complete))
-    //    continue;
     clock=timer_read_time();
-    data = read_channel();
+    data = read_ready_sample();
     if(data==0)
         return;
-    uint32_t temp = 0;
-    uint8_t j=0;
-    while(j<16)
-        if(gpio_adc_sample(temp_in)==0)
-        {
-            temp+=gpio_adc_read(temp_in);
-            j++;
-        }
-    sendf("cartographer_data clock=%u data=%u temp=%u", clock, data, temp);
+    if(idm_home_flag)
+        home_sample(clock, data);
+    if(idm_status)
+    {
+        uint32_t temp = 0;
+        uint8_t j=0;
+        while(j<16)
+            if(gpio_adc_sample(temp_in)==0)
+            {
+                temp+=gpio_adc_read(temp_in);
+                j++;
+            }
+        sendf("cartographer_data clock=%u data=%u temp=%u", clock, data, temp);
+    }
+    if(idm_home_flag && !trigger_method)
+        return;
     if(data>trigger_freq)
     {
-	gpio_out_write(led,1);	
+	gpio_out_write(led,1);
     }
     else if(data<untrigger_freq)
         gpio_out_write(led,0);
