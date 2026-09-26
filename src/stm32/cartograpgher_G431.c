@@ -30,6 +30,11 @@ uint8_t start=0;
 uint32_t trigger_threshold=1000;
 uint8_t home_triggered=0;
 uint32_t home_trigger_clock=0;
+// Touch fires only once the slope drop has held this long. Motor ripple dips
+// recover within half a ripple period; contact does not.
+uint32_t touch_hold_ticks=0;
+uint8_t drop_active=0;
+uint32_t drop_clock=0;
 struct gpio_adc temp_in;
 struct gpio_out led;
 struct gpio_out power;
@@ -250,13 +255,25 @@ home_sample(uint32_t clock, uint32_t data)
     // falling slope and could then never trigger.
     if(max-avr>(int32_t)trigger_threshold && max>100)
     {
-        home_trigger(clock);
-        // One contact per home; the plugin sends stop_home next.
-        idm_home_flag=0;
+        if(!drop_active)
+        {
+            drop_active=1;
+            drop_clock=clock;
+        }
+        if(!timer_is_before(clock, drop_clock+touch_hold_ticks))
+        {
+            // Report where the drop began, so the hold adds press depth
+            // but does not shift the measured position.
+            home_trigger(drop_clock);
+            // One contact per home; the plugin sends stop_home next.
+            idm_home_flag=0;
+        }
     }
-    else if(avr>max)
+    else
     {
-        max=avr;
+        drop_active=0;
+        if(avr>max)
+            max=avr;
     }
 }
 void
@@ -266,7 +283,11 @@ command_idm_home(uint32_t *args)
     idm_trigger_reason=args[1];
     idm_trigger_invert=args[2];
     trigger_threshold=args[3];
-    trigger_method=args[4];
+    // Low byte: method. Upper bits: touch hold in ms. Older firmware only
+    // tests trigger_method for non-zero, so it ignores the hold.
+    trigger_method=args[4] & 0xff;
+    touch_hold_ticks=timer_from_us((args[4] >> 8) * 1000);
+    drop_active=0;
     homing_freq=0;
     start=0;
     max=0;
