@@ -8,6 +8,17 @@
 #include "internal.h" // GPIO
 #include "board/irq.h" // irq_disable
 #define num 10
+#define LDC_REG_STATUS        0x18
+#define LDC_STATUS_UNREAD0    (1 << 3)
+// CLKIN = 170 MHz / 8 = 21.25 MHz, RCOUNT = 0x088C (2188) -> t_conv = 1647.6 us
+#define LDC_CONV_POLL_US      1450
+#define LDC_RETRY_POLL_US     100
+#define LDC_MAX_FAST_RETRIES  20
+#define IDLE_REPORT_TICKS     20000000
+#if CONFIG_FOR_K1
+#define STREAM_MIN_US         4000
+#endif
+
 DECL_CONSTANT("CARTOGRAPHER_SENSOR_FREQ_DIVISOR", 8);
 DECL_CONSTANT("CARTOGRAPHER_ADC_SMOOTH_COUNT", 16);
 uint32_t trigger_freq=33784425,untrigger_freq=33581718;
@@ -16,23 +27,24 @@ struct trsync *idm_ts;
 struct i2cdev_s *idm_i2c;
 //struct i2c_software *bc_is;
 static uint8_t idm_status=0;//激活指标
-static struct task_wake idm_update;
-static struct task_wake idm_delay;
+static uint8_t idm_disabled=0;
+static struct task_wake poll_wake;
+static struct timer poll_timer;
+static uint32_t next_report_time;
+static uint8_t miss_count=0;
+static uint8_t need_lock=1;
+static uint8_t report_time_invalid=0;
 uint8_t trigger_method=0;
 uint8_t idm_home_flag=0;//归零flag
-uint32_t idm_hometime;
 uint32_t homing_freq=0;
 int32_t stack[num];
 int32_t max=0;
-uint8_t dur=20;
 uint8_t current=0;
 uint8_t start=0;
 uint32_t trigger_threshold=1000;
 struct gpio_adc temp_in;
 struct gpio_out led;
 struct gpio_out power;
-struct timer idm_update_timer;
-struct timer delay_timer;
 //struct gpio_in complete;
 uint16_t
 readRegister(uint8_t reg) 
@@ -102,23 +114,52 @@ void configuration(void)
 }
 
 static uint_fast8_t
-idm_task_wakeup(struct timer *timer)
+poll_timer_wakeup(struct timer *timer)
 {
-    sched_wake_task(&idm_update);
-    timer->waketime=timer->waketime+20000000;
-        return SF_RESCHEDULE;
+    sched_wake_task(&poll_wake);
+    return SF_DONE;
 }
-static uint_fast8_t
-idm_delay_wakeup(struct timer *timer)
+
+static void
+schedule_poll_at(uint32_t waketime)
 {
-    sched_wake_task(&idm_delay);
-    #if CONFIG_FOR_K1
-      timer->waketime=timer->waketime+timer_from_us(4000);
-    #else
-      timer->waketime=timer->waketime+timer_from_us(2000);
-    #endif
-        return SF_RESCHEDULE;
+    irq_disable();
+    if (!idm_disabled && !sched_is_shutdown()) {
+        sched_del_timer(&poll_timer);
+        // Avoid arming the timer in the past if I2C/ADC work overran the target
+        uint32_t min_target = timer_read_time() + timer_from_us(50);
+        if (timer_is_before(waketime, min_target))
+            waketime = min_target;
+        poll_timer.waketime = waketime;
+        sched_add_timer(&poll_timer);
+    }
+    irq_enable();
 }
+
+static void
+wake_poll_now(void)
+{
+    if (!idm_disabled && !sched_is_shutdown()) {
+        miss_count = 0;
+        need_lock = 1;
+        sched_del_timer(&poll_timer);
+        sched_wake_task(&poll_wake);
+    }
+}
+
+void
+idm_shutdown(void)
+{
+    idm_home_flag = 0;
+    idm_ts = NULL;
+    idm_status = 0;
+    miss_count = 0;
+    need_lock = 1;
+    report_time_invalid = 1;
+    sched_check_wake(&poll_wake);
+}
+DECL_SHUTDOWN(idm_shutdown);
+
 void
 idm_init(void)
 {
@@ -144,35 +185,40 @@ idm_init(void)
     idm_i2c->i2c_hw = i2c_setup(0, 400000,(0x2A & 0x7f));
     idm_i2c->flags |= 2;
     configuration();
-    idm_update_timer.waketime=timer_read_time()+100000;
-    delay_timer.waketime=timer_read_time()+100000;
-    idm_update_timer.func=idm_task_wakeup;
-    delay_timer.func=idm_delay_wakeup;
-    sched_add_timer(&idm_update_timer);
-    sched_add_timer(&delay_timer);
+    poll_timer.func = poll_timer_wakeup;
+    uint32_t start_time = timer_read_time() + 100000;
+    next_report_time = start_time;
+    schedule_poll_at(start_time);
     //irq_enable();
 }
 DECL_INIT(idm_init);
 
 void turn_off_idm(void)
 {
-    sched_del_timer(&idm_update_timer);
+    irq_disable();
+    idm_disabled = 1;
+    sched_del_timer(&poll_timer);
+    irq_enable();
     gpio_out_write(led,1);
 }
 
 void
 command_idm_stream(uint32_t *args)
 {
-    irq_disable();
-    if(args[0])
-    {
-        idm_status=1;
+    report_time_invalid = 0;
+    if (args[0]) {
+        idm_status = 1;
+        next_report_time = timer_read_time();
+        wake_poll_now();
+    } else {
+        idm_status = 0;
+        miss_count = 0;
+        next_report_time = timer_read_time() + IDLE_REPORT_TICKS;
+        if (!idm_home_flag) {
+            need_lock = 1;
+            schedule_poll_at(next_report_time);
+        }
     }
-    else
-    {
-        idm_status=0;
-    }
-    irq_enable();
 }
 DECL_COMMAND(command_idm_stream,"cartographer_stream en=%u");
 //切换激活状态
@@ -184,91 +230,52 @@ command_idm_set_threshold(uint32_t *args)
 }
 DECL_COMMAND(command_idm_set_threshold,"cartographer_set_threshold trigger=%u untrigger=%u");
 
-void
-idm_home_task(void)
+static void
+process_home_sample(uint32_t data)
 {
-    /*if(!idm_home_flag)
-    {
-        if(idm_hometime==-1)
-            idm_hometime=timer_read_time();
-        if(idm_hometime+10000000>timer_read_time()){
-            if(idm_hometime-10000000>timer_read_time())
-                idm_hometime=timer_read_time();
+    if (trigger_method) {
+        if (homing_freq == 0) {
+            homing_freq = data;
             return;
         }
-        idm_hometime=timer_read_time();
-    }*/
-    if(!idm_home_flag)
-        return;
-    if(trigger_method)
-    {
-	if(homing_freq==0)
-	{
-	    idm_hometime=timer_read_time();
-	    homing_freq = read_channel();
-	    return;
-	}
-	uint32_t time=timer_read_time();
-	
-	if(timer_is_before(time,idm_hometime+timer_from_us(dur*100)))
-	{
-	    return;
-	}
-	idm_hometime=time;
-	uint32_t data=read_channel();
-	if(current<num)
-	{
-	    stack[current]=data-homing_freq;
-	    homing_freq=data;
-	    current++;
-	    if(start==0)
-	    	return;
-	}
-	else
-	{
-	    start=1;
-	    current=0;
-	    stack[current]=data-homing_freq;
-	    homing_freq=data;
-	    current++;
-	}
-	int32_t avr=0;
-	for(int i=0;i<num;i++)
-	    avr+=stack[i];
-	avr=avr/10;
-	if(max>trigger_threshold+avr && max>100)
-	{
-	    trsync_do_trigger(idm_ts, idm_trigger_reason);
-	    homing_freq=0;
-	    start=0;
-	    max=0;
-	    current=0;
-	    }
-	else if(avr>max)
-	{
-	    max=avr;
-	}
-	//irq_disable();
-
-	//irq_enable();
-    }
-    else
-    {
-	uint32_t data = read_channel();
-	if(data==0)
-            return;
-	irq_disable();
-	if(data>trigger_freq)
-	{
-	    trsync_do_trigger(idm_ts, idm_trigger_reason);
-	    gpio_out_write(led,1);
-	}
-	else if(data<untrigger_freq)
-	    gpio_out_write(led,0);
-	irq_enable();
+        if (current < num) {
+            stack[current] = data - homing_freq;
+            homing_freq = data;
+            current++;
+            if (start == 0)
+                return;
+        } else {
+            start = 1;
+            current = 0;
+            stack[current] = data - homing_freq;
+            homing_freq = data;
+            current++;
+        }
+        int32_t avr = 0;
+        for (int i = 0; i < num; i++)
+            avr += stack[i];
+        avr = avr / num;
+        if (max > trigger_threshold + avr && max > 100) {
+            trsync_do_trigger(idm_ts, idm_trigger_reason);
+            homing_freq = 0;
+            start = 0;
+            max = 0;
+            current = 0;
+        } else if (avr > max) {
+            max = avr;
+        }
+    } else {
+        irq_disable();
+        if (data > trigger_freq) {
+            trsync_do_trigger(idm_ts, idm_trigger_reason);
+            gpio_out_write(led, 1);
+        } else if (data < untrigger_freq) {
+            gpio_out_write(led, 0);
+        }
+        irq_enable();
     }
 }
-DECL_TASK(idm_home_task);
+
 void
 command_idm_home(uint32_t *args)
 {
@@ -282,6 +289,7 @@ command_idm_home(uint32_t *args)
     max=0;
     current=0;
     idm_home_flag=1;
+    wake_poll_now();
 }
 DECL_COMMAND(command_idm_home,"cartographer_home trsync_oid=%c trigger_reason=%c trigger_invert=%c threshold=%u trigger_method=%u");
 
@@ -306,36 +314,100 @@ command_idm_base_read(uint32_t *args)
 DECL_COMMAND(command_idm_base_read,"cartographer_base_read len=%c offset=%hu");
 
 void
-idm_update_task(void)
+idm_poll_task(void)
 {
-    if(!idm_status)
-    {
-        if(!sched_check_wake(&idm_update))
-            return;
+    if (!sched_check_wake(&poll_wake))
+        return;
+    if (idm_disabled || sched_is_shutdown())
+        return;
+
+    uint32_t clock = timer_read_time();
+    if (report_time_invalid) {
+        // Rebase after shutdown so next_report_time cannot wrap past 2^31 ticks
+        next_report_time = clock;
+        report_time_invalid = 0;
     }
-    else if(!sched_check_wake(&idm_delay))
-        return;
-    uint32_t data,clock;
-    //if(gpio_in_read(complete))
-    //    continue;
-    clock=timer_read_time();
-    data = read_channel();
-    if(data==0)
-        return;
-    uint32_t temp = 0;
-    uint8_t j=0;
-    while(j<16)
-        if(gpio_adc_sample(temp_in)==0)
-        {
-            temp+=gpio_adc_read(temp_in);
-            j++;
+    uint16_t status = readRegister(LDC_REG_STATUS);
+    if (!(status & LDC_STATUS_UNREAD0)) {
+        uint32_t now = timer_read_time();
+        if (miss_count < LDC_MAX_FAST_RETRIES) {
+            miss_count++;
+            need_lock = 0;
+            schedule_poll_at(now + timer_from_us(LDC_RETRY_POLL_US));
+        } else if (idm_status || idm_home_flag) {
+            need_lock = 1;
+            if (!timer_is_before(now, next_report_time))
+                next_report_time = now;
+            schedule_poll_at(now + timer_from_us(LDC_CONV_POLL_US));
+        } else {
+            miss_count = 0;
+            need_lock = 1;
+            next_report_time = now + IDLE_REPORT_TICKS;
+            schedule_poll_at(next_report_time);
         }
-    sendf("cartographer_data clock=%u data=%u temp=%u", clock, data, temp);
-    if(data>trigger_freq)
-    {
-	gpio_out_write(led,1);	
+        return;
     }
-    else if(data<untrigger_freq)
-        gpio_out_write(led,0);
+
+    miss_count = 0;
+
+    uint32_t data = read_channel();
+    if (data != 0) {
+        if (idm_home_flag)
+            process_home_sample(data);
+
+        uint8_t should_report = 0;
+        if (idm_status) {
+#if CONFIG_FOR_K1
+            if (!timer_is_before(clock, next_report_time))
+                should_report = 1;
+#else
+            should_report = 1;
+#endif
+        } else if (!timer_is_before(clock, next_report_time)) {
+            should_report = 1;
+        }
+
+        if (should_report) {
+#if CONFIG_FOR_K1
+            if (idm_status) {
+                next_report_time += timer_from_us(STREAM_MIN_US);
+                if (!timer_is_before(clock, next_report_time))
+                    next_report_time = clock + timer_from_us(STREAM_MIN_US);
+            } else {
+                next_report_time = clock + IDLE_REPORT_TICKS;
+            }
+#else
+            next_report_time = clock + IDLE_REPORT_TICKS;
+#endif
+            uint32_t temp = 0;
+            uint8_t j = 0;
+            while (j < 16) {
+                if (gpio_adc_sample(temp_in) == 0) {
+                    temp += gpio_adc_read(temp_in);
+                    j++;
+                }
+            }
+            sendf("cartographer_data clock=%u data=%u temp=%u", clock, data, temp);
+            if (data > trigger_freq)
+                gpio_out_write(led, 1);
+            else if (data < untrigger_freq)
+                gpio_out_write(led, 0);
+        }
+    } else if (!timer_is_before(clock, next_report_time)) {
+        next_report_time = clock;
+    }
+
+    if (idm_status || idm_home_flag) {
+        // Half-step until the first UNREAD0 miss to phase-lock onto the conversion edge
+        uint32_t poll_us = need_lock ? (LDC_CONV_POLL_US / 2) : LDC_CONV_POLL_US;
+        schedule_poll_at(clock + timer_from_us(poll_us));
+    } else {
+        need_lock = 1;
+        uint32_t target = next_report_time;
+        uint32_t now = timer_read_time();
+        if (timer_is_before(target, now + timer_from_us(50)))
+            target = now + IDLE_REPORT_TICKS;
+        schedule_poll_at(target);
+    }
 }
-DECL_TASK(idm_update_task);
+DECL_TASK(idm_poll_task);
